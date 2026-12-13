@@ -96,6 +96,8 @@
             text-decoration: none; font-size: 11px; font-weight: bold; margin-right: 4px; margin-top: 6px;
         }
 
+        #modo-rota { padding: 6px; border-radius: 8px; border: 1px solid #ccc; font-size: 12px; margin-bottom: 6px; }
+
         /* MODAL DE CÓDIGO JS */
         #modal-codigo {
             display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
@@ -130,6 +132,10 @@
     <div class="painel-guarda">
         <p id="status-texto">Ajustando coordenadas na estrada...</p>
         <p id="distancia-texto"></p>
+        <select id="modo-rota" onchange="mudarModo()">
+            <option value="drive">🏍️ Carro / Moto</option>
+            <option value="walk">🚶 A pé</option>
+        </select>
         <div id="botoes-painel">
             <button class="btn-acao" onclick="centralizarMim()">Centralizar em Mim</button>
         </div>
@@ -157,10 +163,41 @@
         // 1. Inicializa o mapa em Carlópolis
         const map = L.map('map').setView([-23.4310, -49.7170], 15);
 
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 19,
-            attribution: '© OpenStreetMap'
-        }).addTo(map);
+        // =====================================================================
+        // CHAVE DO MAPA E DAS ROTAS (gratuita, permite uso comercial)
+        // Crie em https://myprojects.geoapify.com e cole entre as aspas.
+        // =====================================================================
+        const CHAVE_NO_CODIGO = "";
+
+        // A chave também pode ser colada na própria tela (fica salva no aparelho)
+        let chaveSalva = "";
+        try { chaveSalva = localStorage.getItem('chave-geoapify') || ""; } catch (e) {}
+        const CHAVE_GEOAPIFY = CHAVE_NO_CODIGO || chaveSalva;
+
+        function colarChave() {
+            const chave = (prompt("Cole aqui a chave (API Key) do Geoapify:", chaveSalva) || "").trim();
+            if (!chave) return;
+            try {
+                localStorage.setItem('chave-geoapify', chave);
+                location.reload();
+            } catch (e) {
+                alert("Este navegador não deixou salvar. Cole a chave no código, em CHAVE_NO_CODIGO.");
+            }
+        }
+
+        if (CHAVE_GEOAPIFY) {
+            L.tileLayer(`https://maps.geoapify.com/v1/tile/osm-bright/{z}/{x}/{y}.png?apiKey=${CHAVE_GEOAPIFY}`, {
+                maxZoom: 20,
+                attribution: 'Powered by <a href="https://www.geoapify.com/">Geoapify</a> | © OpenStreetMap contributors'
+            }).addTo(map);
+        } else if (location.protocol.startsWith('http')) {
+            // Sem chave: só funciona com a página publicada em um endereço https
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19,
+                referrerPolicy: 'strict-origin-when-cross-origin',
+                attribution: '© OpenStreetMap contributors'
+            }).addTo(map);
+        }
 
         // 2. LISTA INICIAL DE ENDEREÇOS DA RONDA
         let enderecosRonda = [
@@ -488,7 +525,13 @@ const enderecos = [
         // VARIÁVEIS DE ESTADO
         let pontosTratadosGlobal = [];
         let marcadoresCamadas = [];
-        let linhaPolyline = null;
+        let camadaRota = null;          // tracejado até a casa atual
+        let rotaAtual = null;           // { id, pontos: [[lat,lng]], reta: bool }
+        let seqRota = 0;                // descarta respostas antigas
+        let ultimaConsulta = 0;
+        let temporizadorRota = null;
+        let ultimaChegada = 0;
+        let precisaoGPS = null;
         let marcadorTempClique = null;
         let emNavegacao = false;
         let pontoAtualIndex = 0;
@@ -513,23 +556,6 @@ const enderecos = [
                 })
             }).addTo(map);
         });
-
-        // API OSRM NEAREST (Ajuste para a via mais próxima)
-        async function snapToRoad(lat, lng) {
-            if (!lat || !lng || isNaN(lat) || isNaN(lng)) return { lat, lng };
-            try {
-                const url = `https://router.project-osrm.org/nearest/v1/driving/${lng},${lat}`;
-                const response = await fetch(url);
-                const data = await response.json();
-                if (data.code === 'Ok' && data.waypoints && data.waypoints.length > 0) {
-                    const [snappedLng, snappedLat] = data.waypoints[0].location;
-                    return { lat: snappedLat, lng: snappedLng };
-                }
-            } catch (error) {
-                console.warn("Falha no OSRM. Mantendo ponto original:", error);
-            }
-            return { lat, lng };
-        }
 
         // PROCESSAR E ADICIONAR NOVO PONTO
         async function processarEAdicionarPonto() {
@@ -580,8 +606,7 @@ const enderecos = [
                 return;
             }
 
-            statusElem.innerText = "Ajustando ponto na pista...";
-            const coordAjustada = await snapToRoad(finalLat, finalLng);
+            const coordAjustada = { lat: finalLat, lng: finalLng };
 
             const nomeFinal = nomeVal !== "" ? nomeVal : (buscaVal !== "" ? buscaVal : `Ponto ${novoId}`);
 
@@ -592,6 +617,8 @@ const enderecos = [
                 lng: coordAjustada.lng,
                 coletada: false
             };
+
+            const idAlvo = emNavegacao ? pontosTratadosGlobal[pontoAtualIndex].id : null;
 
             // Remove da lista se já existir o mesmo ID para atualizar
             pontosTratadosGlobal = pontosTratadosGlobal.filter(p => p.id !== novoId);
@@ -612,6 +639,12 @@ const enderecos = [
             document.getElementById('novo-busca').value = '';
             document.getElementById('novo-lat').value = '';
             document.getElementById('novo-lng').value = '';
+
+            if (idAlvo !== null) {
+                pontoAtualIndex = pontosTratadosGlobal.findIndex(p => p.id === idAlvo);
+                rotaAtual = null;
+                pedirRota();
+            }
 
             renderizarMapa();
             map.setView([coordAjustada.lat, coordAjustada.lng], 17);
@@ -639,32 +672,54 @@ const enderecos = [
             alert("Código copiado para a área de transferência! Cole no seu arquivo .html.");
         }
 
-        // CARREGA E AJUSTA OS PONTOS INICIAIS
-        async function inicializarRota() {
-            pontosTratadosGlobal = await Promise.all(
-                enderecosRonda.map(async (ponto) => {
-                    const coordAjustada = await snapToRoad(ponto.lat, ponto.lng);
-                    return { ...ponto, lat: coordAjustada.lat, lng: coordAjustada.lng };
-                })
-            );
+        // PROGRESSO SALVO NO APARELHO (não se perde se a página recarregar)
+        const CHAVE_PROGRESSO = 'ronda-visitadas';
 
-            pontosTratadosGlobal.sort((a, b) => a.id - b.id);
+        function salvarProgresso() {
+            try {
+                const ids = pontosTratadosGlobal.filter(p => p.coletada).map(p => p.id);
+                localStorage.setItem(CHAVE_PROGRESSO, JSON.stringify(ids));
+            } catch (e) {}
+        }
+
+        function lerProgresso() {
+            try { return JSON.parse(localStorage.getItem(CHAVE_PROGRESSO)) || []; } catch (e) { return []; }
+        }
+
+        // CARREGA OS PONTOS EM ORDEM NUMÉRICA CRESCENTE
+        function inicializarRota() {
+            const visitadas = lerProgresso();
+            pontosTratadosGlobal = enderecosRonda
+                .map(p => ({ ...p, coletada: visitadas.includes(p.id) }))
+                .sort((a, b) => a.id - b.id);
 
             renderizarMapa();
-            document.getElementById('status-texto').innerText = "Ronda pronta! Clique em Iniciar Ronda.";
+
+            const semHttps = !location.protocol.startsWith('http');
+            document.getElementById('status-texto').innerText = (!CHAVE_GEOAPIFY && semHttps)
+                ? "⚠️ Falta a chave do mapa. Toque em 'Chave do mapa'."
+                : "Ronda pronta! Clique em Iniciar Ronda.";
+
+            if (!CHAVE_GEOAPIFY && semHttps) {
+                document.getElementById('distancia-texto').innerText = "O mapa precisa da chave: toque em '🔑 Chave do mapa'.";
+            }
+
+            const temProgresso = pontosTratadosGlobal.some(p => p.coletada);
             document.getElementById('botoes-painel').innerHTML = `
-                <button class="btn-acao btn-secundario" onclick="iniciarRonda()">🚀 Iniciar Ronda</button>
+                <button class="btn-acao btn-secundario" onclick="iniciarRonda()">${temProgresso ? '▶️ Continuar Ronda' : '🚀 Iniciar Ronda'}</button>
+                ${temProgresso ? '<button class="btn-acao" onclick="reiniciarRonda()">🔄 Do começo</button>' : ''}
+                <button class="btn-acao btn-secundario" onclick="colarChave()">🔑 Chave do mapa</button>
                 <button class="btn-acao" onclick="centralizarMim()">Centralizar em Mim</button>
             `;
         }
 
         // DESENHA OS MARCADORES E LINHAS NO MAPA
         function renderizarMapa() {
+            // Durante a ronda, esconde o painel de cadastro para liberar o mapa
+            document.querySelector('.painel-adicionar').style.display = emNavegacao ? 'none' : 'flex';
+
             marcadoresCamadas.forEach(m => map.removeLayer(m));
             marcadoresCamadas = [];
-            if (linhaPolyline) map.removeLayer(linhaPolyline);
-
-            let coordenadasLinha = [];
 
             pontosTratadosGlobal.forEach((ponto, indice) => {
                 let iconeHtml = '';
@@ -672,7 +727,7 @@ const enderecos = [
 
                 if (emNavegacao && indice === pontoAtualIndex) {
                     classeIcone = 'marcador-alvo';
-                    iconeHtml = `<div class="${classeIcone}">🎯</div>`;
+                    iconeHtml = `<div class="${classeIcone}">${ponto.id}</div>`;
                 } else if (ponto.coletada) {
                     classeIcone = 'marcador-concluido';
                     iconeHtml = `<div class="${classeIcone}">✔️</div>`;
@@ -702,36 +757,186 @@ const enderecos = [
                     </div>
                 `;
 
-                const marker = L.marker([ponto.lat, ponto.lng], { icon: icone })
+                const marker = L.marker([ponto.lat, ponto.lng], { icon: icone, zIndexOffset: classeIcone === 'marcador-alvo' ? 1000 : 0 })
                     .addTo(map)
                     .bindPopup(popupHtml);
 
                 marcadoresCamadas.push(marker);
-                coordenadasLinha.push([ponto.lat, ponto.lng]);
             });
+        }
 
-            if (coordenadasLinha.length > 0) {
-                linhaPolyline = L.polyline(coordenadasLinha, {
-                    color: 'blue', weight: 4, opacity: 0.6, dashArray: '8, 8'
-                }).addTo(map);
+        // ============ ROTA TRACEJADA PELAS RUAS ============
+        function metros(a, b) { return map.distance(a, b); }
+
+        // Distância do guarda ao trajeto e quanto ainda falta percorrer
+        function posicaoNaRota(pos, pontos) {
+            const kx = 111320 * Math.cos(pos[0] * Math.PI / 180), ky = 110540;
+            const xy = p => [(p[1] - pos[1]) * kx, (p[0] - pos[0]) * ky];
+            let melhor = { desvio: Infinity, i: 0, t: 0 };
+            for (let i = 0; i < pontos.length - 1; i++) {
+                const [ax, ay] = xy(pontos[i]), [bx, by] = xy(pontos[i + 1]);
+                const dx = bx - ax, dy = by - ay;
+                const c = dx * dx + dy * dy;
+                const t = c ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / c)) : 0;
+                const d = Math.hypot(ax + t * dx, ay + t * dy);
+                if (d < melhor.desvio) melhor = { desvio: d, i, t };
+            }
+            let resta = 0;
+            for (let i = melhor.i; i < pontos.length - 1; i++) {
+                const trecho = metros(pontos[i], pontos[i + 1]);
+                resta += i === melhor.i ? trecho * (1 - melhor.t) : trecho;
+            }
+            return { desvio: melhor.desvio, resta };
+        }
+
+        async function consultarRota(origem, destino, modo) {
+            const controle = new AbortController();
+            const limite = setTimeout(() => controle.abort(), 10000);
+            try {
+                let url;
+                if (CHAVE_GEOAPIFY) {
+                    url = `https://api.geoapify.com/v1/routing?waypoints=${origem.join(',')}|${destino.join(',')}&mode=${modo}&apiKey=${CHAVE_GEOAPIFY}`;
+                } else {
+                    // Servidor público de testes: uso não comercial, máx. 1 consulta por segundo
+                    const perfil = modo === 'walk' ? 'routed-foot' : 'routed-car';
+                    url = `https://routing.openstreetmap.de/${perfil}/route/v1/driving/${origem[1]},${origem[0]};${destino[1]},${destino[0]}?overview=full&geometries=geojson`;
+                }
+                const resposta = await fetch(url, { signal: controle.signal });
+                if (!resposta.ok) throw new Error('Erro ' + resposta.status);
+                const dados = await resposta.json();
+                const linhas = CHAVE_GEOAPIFY
+                    ? dados.features[0].geometry.coordinates.flat()
+                    : dados.routes[0].geometry.coordinates;
+                return linhas.map(c => [c[1], c[0]]);
+            } finally {
+                clearTimeout(limite);
             }
         }
+
+        // Agenda o cálculo respeitando o intervalo mínimo entre consultas
+        function pedirRota() {
+            clearTimeout(temporizadorRota);
+            const seq = ++seqRota;
+            const espera = Math.max(0, 1500 - (Date.now() - ultimaConsulta));
+            temporizadorRota = setTimeout(() => calcularRota(seq), espera);
+        }
+
+        async function calcularRota(seq) {
+            if (!emNavegacao || seq !== seqRota) return;
+            const alvo = pontosTratadosGlobal[pontoAtualIndex];
+            const anterior = pontosTratadosGlobal[pontoAtualIndex - 1];
+
+            // Sai da posição do GPS; sem GPS, sai da casa anterior
+            const origem = latGuarda !== null ? [latGuarda, lngGuarda]
+                         : anterior ? [anterior.lat, anterior.lng] : null;
+            if (!origem) {
+                document.getElementById('distancia-texto').innerText = "Aguardando GPS para traçar a rota...";
+                return;
+            }
+
+            ultimaConsulta = Date.now();
+            let pontos, reta = false;
+            try {
+                pontos = await consultarRota(origem, [alvo.lat, alvo.lng], document.getElementById('modo-rota').value);
+            } catch (e) {
+                console.warn("Rota indisponível:", e);
+                pontos = [origem, [alvo.lat, alvo.lng]];
+                reta = true;
+            }
+            if (!emNavegacao || seq !== seqRota) return;
+
+            rotaAtual = { id: alvo.id, pontos, reta };
+            desenharRota(alvo);
+            map.fitBounds(L.latLngBounds(pontos.concat([[alvo.lat, alvo.lng]])), {
+                paddingTopLeft: [30, 150], paddingBottomRight: [30, 220], maxZoom: 18
+            });
+            atualizarDistancia();
+        }
+
+        function desenharRota(alvo) {
+            apagarDesenho();
+            const { pontos, reta } = rotaAtual;
+            camadaRota = L.layerGroup([
+                L.polyline(pontos, { color: '#fff', weight: 9, opacity: 0.9 }),
+                L.polyline(pontos, { color: reta ? '#ff9800' : '#0057ff', weight: 5, dashArray: '10, 10' }),
+                // trecho final da rua até a porta da casa
+                L.polyline([pontos[pontos.length - 1], [alvo.lat, alvo.lng]], { color: '#0057ff', weight: 3, dashArray: '2, 7' })
+            ]).addTo(map);
+        }
+
+        function apagarDesenho() {
+            if (camadaRota) map.removeLayer(camadaRota);
+            camadaRota = null;
+        }
+
+        function limparRota() {
+            clearTimeout(temporizadorRota);
+            seqRota++;
+            rotaAtual = null;
+            apagarDesenho();
+        }
+
+        function atualizarDistancia() {
+            if (!emNavegacao) return;
+            const texto = document.getElementById('distancia-texto');
+            const alvo = pontosTratadosGlobal[pontoAtualIndex];
+
+            if (latGuarda === null) {
+                texto.innerText = "Sem GPS: rota a partir da casa anterior. Use 'Cheguei'.";
+                return;
+            }
+            const reta = Math.round(metros([latGuarda, lngGuarda], [alvo.lat, alvo.lng]));
+            if (!rotaAtual || rotaAtual.id !== alvo.id) {
+                texto.innerText = `Calculando rota... (${reta} m em linha reta)`;
+            } else if (rotaAtual.reta) {
+                texto.innerText = `Rota pelas ruas indisponível. ${reta} m em linha reta.`;
+            } else {
+                const falta = Math.round(posicaoNaRota([latGuarda, lngGuarda], rotaAtual.pontos).resta);
+                texto.innerText = `Faltam ${falta} m pela rua (${reta} m em linha reta)`;
+            }
+        }
+
+        function mudarModo() {
+            if (emNavegacao) { rotaAtual = null; apagarDesenho(); pedirRota(); }
+        }
+
+        // Mantém a tela do celular ligada durante a ronda (requer https)
+        let travaTela = null;
+        async function manterTelaLigada() {
+            try {
+                if ('wakeLock' in navigator) travaTela = await navigator.wakeLock.request('screen');
+            } catch (e) {}
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && emNavegacao) manterTelaLigada();
+        });
 
         // CONTROLES DE NAVEGAÇÃO GUIADA
         function iniciarRonda() {
             emNavegacao = true;
             pontoAtualIndex = pontosTratadosGlobal.findIndex(p => !p.coletada);
-            if (pontoAtualIndex === -1) pontoAtualIndex = 0;
+            if (pontoAtualIndex === -1) {
+                reiniciarRonda();
+                return;
+            }
 
+            ultimaChegada = Date.now();
+            manterTelaLigada();
             atualizarEstadoNavegacao();
         }
 
         function concluirPontoAtual() {
+            if (!emNavegacao) return;
             tocarBeep();
+            ultimaChegada = Date.now();
             pontosTratadosGlobal[pontoAtualIndex].coletada = true;
-            pontoAtualIndex++;
+            salvarProgresso();
+            limparRota();
 
-            if (pontoAtualIndex >= pontosTratadosGlobal.length) {
+            // Próxima casa não visitada, em ordem crescente
+            const proximo = pontosTratadosGlobal.findIndex((p, i) => i > pontoAtualIndex && !p.coletada);
+
+            if (proximo === -1) {
                 emNavegacao = false;
                 renderizarMapa();
                 document.getElementById('status-texto').innerText = "🎉 Ronda Finalizada com Sucesso!";
@@ -743,6 +948,7 @@ const enderecos = [
                 return;
             }
 
+            pontoAtualIndex = proximo;
             atualizarEstadoNavegacao();
         }
 
@@ -752,7 +958,7 @@ const enderecos = [
 
             map.setView([pontoAtual.lat, pontoAtual.lng], 17);
 
-            document.getElementById('status-texto').innerText = `Parada ${pontoAtualIndex + 1} de ${pontosTratadosGlobal.length}: ${pontoAtual.nome}`;
+            document.getElementById('status-texto').innerText = `Nº ${pontoAtual.id} (${pontoAtualIndex + 1} de ${pontosTratadosGlobal.length}): ${pontoAtual.nome}`;
             
             document.getElementById('botoes-painel').innerHTML = `
                 <button class="btn-acao" onclick="concluirPontoAtual()">✅ Cheguei / Próximo</button>
@@ -761,11 +967,13 @@ const enderecos = [
                 <button class="btn-acao btn-perigo" onclick="encerrarRonda()">🛑 Encerrar</button>
             `;
 
-            calcularDistanciaAtePontoAtual();
+            atualizarDistancia();
+            pedirRota();
         }
 
         function encerrarRonda() {
             emNavegacao = false;
+            limparRota();
             renderizarMapa();
             document.getElementById('status-texto').innerText = "Ronda pausada.";
             document.getElementById('distancia-texto').innerText = "";
@@ -777,6 +985,8 @@ const enderecos = [
 
         function reiniciarRonda() {
             pontosTratadosGlobal.forEach(p => p.coletada = false);
+            salvarProgresso();
+            limparRota();
             iniciarRonda();
         }
 
@@ -810,6 +1020,7 @@ const enderecos = [
         function aoMoverGPS(posicao) {
             latGuarda = posicao.coords.latitude;
             lngGuarda = posicao.coords.longitude;
+            precisaoGPS = posicao.coords.accuracy;
 
             if (!meuMarcador) {
                 meuMarcador = L.circleMarker([latGuarda, lngGuarda], {
@@ -820,21 +1031,37 @@ const enderecos = [
                 meuMarcador.setLatLng([latGuarda, lngGuarda]);
             }
 
-            if (emNavegacao) {
-                calcularDistanciaAtePontoAtual();
-            }
+            if (emNavegacao) acompanharGuarda();
         }
 
-        function calcularDistanciaAtePontoAtual() {
-            if (latGuarda === null || lngGuarda === null || !emNavegacao) return;
-
+        // Chegada automática e recálculo quando sai do caminho
+        function acompanharGuarda() {
             const alvo = pontosTratadosGlobal[pontoAtualIndex];
-            const distMetros = Math.round(map.distance([latGuarda, lngGuarda], [alvo.lat, alvo.lng]));
+            const eu = [latGuarda, lngGuarda];
+            const temRota = rotaAtual && rotaAtual.id === alvo.id;
 
-            document.getElementById('distancia-texto').innerText = `Distância até o ponto: ${distMetros} metros`;
+            let chegou = metros(eu, [alvo.lat, alvo.lng]) <= 25;
+            if (temRota && !rotaAtual.reta) {
+                // casa afastada da rua: vale o ponto da rua em frente a ela
+                const fim = rotaAtual.pontos[rotaAtual.pontos.length - 1];
+                chegou = chegou || (metros(fim, [alvo.lat, alvo.lng]) <= 80 && metros(eu, fim) <= 15);
+            }
 
-            if (distMetros <= 25) {
+            // Ignora GPS impreciso e espera 5 s para não pular várias casas de uma vez
+            if (chegou && precisaoGPS <= 40 && Date.now() - ultimaChegada > 5000) {
                 concluirPontoAtual();
+                return;
+            }
+
+            atualizarDistancia();
+
+            const passou = Date.now() - ultimaConsulta;
+            if (!temRota) {
+                if (passou > 12000) pedirRota();
+            } else if (rotaAtual.reta) {
+                if (passou > 15000) pedirRota();
+            } else if (passou > 8000 && precisaoGPS <= 40 && posicaoNaRota(eu, rotaAtual.pontos).desvio > 40) {
+                pedirRota();
             }
         }
 
